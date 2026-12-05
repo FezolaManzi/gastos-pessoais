@@ -4,7 +4,9 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { carregar, raiz } from './preparar-dados.mjs';
 import { normalizar } from '../src/inter-ofx.js';
-import { A_CLASSIFICAR, FATURA, INVESTIMENTO, OUTRAS_ENTRADAS, PRESENTES, REPASSE, SALARIO, VIAGEM } from '../src/categorias.js';
+import {
+  A_CLASSIFICAR, CARTAO_SEM_DETALHE, FATURA, INVESTIMENTO, OUTRAS_ENTRADAS, PRESENTES, REPASSE, SALARIO, VIAGEM,
+} from '../src/categorias.js';
 import { dinheiroLivre, diasNoMes, ehFixo, totalFixos } from '../src/envelope.js';
 
 const CORTE_TESTE = '2026-10-01';
@@ -39,7 +41,7 @@ if (soma(transacoes) !== ajustes.saldoFinal - ajustes.saldoInicial) throw new Er
 const linhasMes = meses.map((m) => {
   const v = (l) => -soma(noMes(l, m));
   const sal = -v(cat(SALARIO));
-  const total = v(diaADia) + v(viagem) + v(cat(INVESTIMENTO)) + v(cat(PRESENTES)) + v(repasse) + v(cat(FATURA));
+  const total = v(diaADia) + v(viagem) + v(cat(INVESTIMENTO)) + v(cat(PRESENTES)) + v(repasse) + v(cat(FATURA, CARTAO_SEM_DETALHE));
   return [m, brl(sal), brl(-v(cat(OUTRAS_ENTRADAS))), brl(v(semFixos)), brl(v(fixos)), brl(v(diaADia)), brl(v(viagem)),
     brl(v(cat(PRESENTES))), brl(v(cat(INVESTIMENTO))), brl(v(repasse)), brl(sal - total)];
 });

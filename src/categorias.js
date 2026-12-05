@@ -7,9 +7,14 @@ export const VIAGEM = 'Viagem';
 export const PRESENTES = 'Presentes';
 export const REPASSE = 'Repasse/terceiros';
 export const INVESTIMENTO = 'Investimento';
+export const RESERVA = 'Reserva';
 export const SALARIO = 'Salário';
 export const OUTRAS_ENTRADAS = 'Outras entradas';
+export const EXTRA = 'Extra';
+// Pagamento de fatura: não conta quando a fatura foi importada; sem ela, conta como gasto no dia do pagamento.
 export const FATURA = 'Fatura do cartão';
+export const CARTAO_SEM_DETALHE = 'Cartão (sem detalhe)';
+export const DESTINOS_EXTRA = [RESERVA, VIAGEM, 'Outro'];
 
 export const CATEGORIAS_GASTO = [
   'Mercado',
@@ -27,6 +32,7 @@ export const CATEGORIAS_GASTO = [
   'Transferências pessoais',
   REPASSE,
   INVESTIMENTO,
+  RESERVA,
 ];
 
 export const REGRAS_GENERICAS = [
@@ -62,7 +68,7 @@ export function categorizarTransacao(transacao, regras, salario) {
   if (ehCredito(transacao)) {
     return { categoria: transacao.centavos === salario ? SALARIO : OUTRAS_ENTRADAS, regra: null };
   }
-  if (transacao.tipo === 'pagamento_fatura') return { categoria: FATURA, regra: null };
+  if (transacao.tipo === 'pagamento_fatura') return { categoria: CARTAO_SEM_DETALHE, regra: null };
   return categorizar(transacao, regras);
 }
 

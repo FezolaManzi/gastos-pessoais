@@ -22,9 +22,11 @@ No dia a dia, lance só o que não aparece no extrato, como dinheiro em espécie
 
 ## Todo mês
 
-- O envelope recomeça no dia 1. Se sobrou, o app mostra quanto mandar para a reserva. A falta não passa para o mês seguinte e fica no histórico, em **Resumo**.
-- Categorize a transferência para a reserva como **Investimento**, para ela não contar como gasto.
-- Importe a fatura do cartão em CSV: as compras descontam no dia da compra, e o pagamento da fatura não conta como gasto.
+- O envelope recomeça no dia 1. Em **Hoje**, aparece quanto pode gastar no dia e quanto resta até o fim do mês. Se sobrou, o app mostra quanto mandar para a reserva. A falta não passa para o mês seguinte e fica no histórico, em **Resumo**.
+- **Investimento** e **Reserva** são categorias separadas e nenhuma conta como gasto. As duas somam no "Investido este mês", que deve chegar ao investimento mensal até o dia 5; depois disso o app avisa.
+- Em **Ajustes**, informe a meta e o saldo atual da reserva. As transferências categorizadas como Reserva depois disso somam sozinhas, e o progresso aparece em **Resumo**.
+- Entradas extras (13º, presentes): categorize como **Extra** e escolha o destino (Reserva, Viagem ou Outro). Ficam fora do envelope.
+- Importe a fatura do cartão em CSV: as compras descontam no dia da compra. Sem a fatura, o pagamento dela conta como **Cartão (sem detalhe)** no dia em que foi pago e o app avisa; ao importar o CSV, o pagamento é trocado pelas compras, sem duplicar.
 
 ## Backup
 

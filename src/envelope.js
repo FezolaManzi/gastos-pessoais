@@ -1,13 +1,27 @@
 // Conta do envelope e resumos mensais. Valores sempre em centavos.
 import { normalizar } from './inter-ofx.js';
 import { mesSeguinte } from './lancamento.js';
-import { A_CLASSIFICAR, FATURA, INVESTIMENTO, OUTRAS_ENTRADAS, PRESENTES, REPASSE, SALARIO, VIAGEM } from './categorias.js';
+import {
+  A_CLASSIFICAR, CARTAO_SEM_DETALHE, DESTINOS_EXTRA, EXTRA, FATURA, INVESTIMENTO, OUTRAS_ENTRADAS, PRESENTES, REPASSE, RESERVA, SALARIO, VIAGEM,
+} from './categorias.js';
 
 const TOLERANCIA_FIXO = 0.1;
-const SEMPRE_FORA = [REPASSE, INVESTIMENTO];
-const NAO_GASTO = [REPASSE, INVESTIMENTO, FATURA, SALARIO, OUTRAS_ENTRADAS];
+const SEMPRE_FORA = [REPASSE, INVESTIMENTO, RESERVA, EXTRA];
+const NAO_GASTO = [REPASSE, INVESTIMENTO, RESERVA, FATURA, SALARIO, OUTRAS_ENTRADAS, EXTRA];
+export const DIA_LIMITE_INVESTIMENTO = 5;
 
-export const CONFIG_PADRAO = { salario: 0, investimento: 0, fixos: [], foraDoEnvelope: [], fechamentos: {}, inicioHistorico: null };
+export const CONFIG_PADRAO = {
+  salario: 0,
+  investimento: 0,
+  fixos: [],
+  foraDoEnvelope: [],
+  fechamentos: {},
+  inicioHistorico: null,
+  reservaMeta: 1800000,
+  reservaSaldo: 0,
+  reservaSaldoEm: null,
+  faturasAguardando: [],
+};
 
 export function diasNoMes(mes) {
   const [ano, m] = mes.split('-').map(Number);
@@ -31,7 +45,8 @@ export function ehFixo(t, fixos) {
 }
 
 export function contaNoEnvelope(t, config) {
-  if (t.tipo === 'pix_recebido' || t.tipo === 'pagamento_fatura') return false;
+  if (t.tipo === 'pagamento_fatura') return t.categoria === CARTAO_SEM_DETALHE;
+  if (t.tipo === 'pix_recebido') return false;
   if (t.centavos > 0 && !['pix_devolvido', 'cartao'].includes(t.tipo)) return false;
   if (SEMPRE_FORA.includes(t.categoria) || config.foraDoEnvelope.includes(t.categoria)) return false;
   return !ehFixo(t, config.fixos);
@@ -57,7 +72,41 @@ export function calcularEnvelope(config, transacoes, hoje) {
     gastoMes,
     saldoAnterior,
     podeHoje: acumulado(dia) - gastoMes,
+    restaMes: livre - gastoMes,
   };
+}
+
+const somaSaidas = (lista) => lista.reduce((s, t) => s - t.centavos, 0);
+
+export function investidoNoMes(transacoes, mes) {
+  const doMes = transacoes.filter((t) => t.data.slice(0, 7) === mes);
+  const investimento = somaSaidas(doMes.filter((t) => t.categoria === INVESTIMENTO));
+  const reserva = somaSaidas(doMes.filter((t) => t.categoria === RESERVA));
+  return { investimento, reserva, total: investimento + reserva };
+}
+
+// O investimento do mês (Investimento + Reserva) deve estar completo até o dia 5.
+// Se o extrato importado não chega ao dia 5, a transferência pode já ter sido feita.
+export function statusInvestimento(config, transacoes, hoje, ultimoExtrato) {
+  const mes = hoje.slice(0, 7);
+  const prazo = `${mes}-${String(DIA_LIMITE_INVESTIMENTO).padStart(2, '0')}`;
+  const { investimento, reserva, total } = investidoNoMes(transacoes, mes);
+  const falta = Math.max(0, config.investimento - total);
+  return {
+    meta: config.investimento,
+    investimento,
+    reserva,
+    investido: total,
+    falta,
+    atrasado: falta > 0 && hoje > prazo,
+    extratoAntesDoPrazo: !ultimoExtrato || ultimoExtrato < prazo,
+  };
+}
+
+// O saldo informado vale até a data em que foi informado; transferências para a Reserva depois disso somam.
+export function saldoReserva(config, transacoes) {
+  const desde = config.reservaSaldoEm;
+  return config.reservaSaldo + somaSaidas(transacoes.filter((t) => t.categoria === RESERVA && (!desde || t.data > desde)));
 }
 
 function gastoNoEnvelope(config, transacoes, mes) {
@@ -109,8 +158,25 @@ export function resumoMes(transacoes, mes, config) {
   const diaADia = gastos
     .filter((t) => ![VIAGEM, PRESENTES].includes(t.categoria) && !ehFixo(t, config.fixos))
     .reduce((s, t) => s - t.centavos, 0);
-  const aporte = doMes.filter((t) => t.categoria === INVESTIMENTO).reduce((s, t) => s - t.centavos, 0);
-  return { mes, total, diaADia, aporte, viagem: porCategoria.get(VIAGEM) || 0, porCategoria, aClassificar: porCategoria.get(A_CLASSIFICAR) || 0 };
+  const aportes = investidoNoMes(doMes, mes);
+  const extras = doMes.filter((t) => t.categoria === EXTRA);
+  const porDestino = new Map(DESTINOS_EXTRA.map((d) => [d, 0]));
+  for (const t of extras) {
+    const destino = DESTINOS_EXTRA.includes(t.destino) ? t.destino : DESTINOS_EXTRA.at(-1);
+    porDestino.set(destino, porDestino.get(destino) + t.centavos);
+  }
+  return {
+    mes,
+    total,
+    diaADia,
+    aporte: aportes.total,
+    investimento: aportes.investimento,
+    reserva: aportes.reserva,
+    extras: { total: extras.reduce((s, t) => s + t.centavos, 0), porDestino },
+    viagem: porCategoria.get(VIAGEM) || 0,
+    porCategoria,
+    aClassificar: porCategoria.get(A_CLASSIFICAR) || 0,
+  };
 }
 
 export function compararMeses(atual, anterior) {

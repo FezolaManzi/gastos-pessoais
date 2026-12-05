@@ -1,5 +1,5 @@
 // Abre do cache na hora e atualiza em segundo plano: versão nova vale na próxima abertura.
-const CACHE = 'gastos-v2';
+const CACHE = 'gastos-v3';
 const ARQUIVOS = [
   './',
   'index.html',

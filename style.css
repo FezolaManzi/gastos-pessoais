@@ -60,6 +60,7 @@ p { margin: 0 0 8px; }
 .destaque { text-align: center; padding: 24px 14px; }
 .destaque .rotulo { font-size: 16px; color: var(--suave); }
 .destaque .valor { font-size: 46px; font-weight: 700; line-height: 1.15; margin: 4px 0; font-variant-numeric: tabular-nums; }
+.destaque .resta { font-size: 17px; font-weight: 600; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
 
 .aviso {
   display: block;
@@ -75,6 +76,8 @@ p { margin: 0 0 8px; }
   text-align: left;
   text-decoration: none;
 }
+
+.aviso.alerta { background: var(--falta-fundo); }
 
 .linha-lanc { display: flex; gap: 8px; margin-bottom: 12px; }
 
@@ -175,6 +178,7 @@ button {
 
 .lista-acao { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--linha); }
 .lista-acao button { background: none; border: 0; color: var(--falta); padding: 4px 8px; }
+.lista-acao button.neutro { color: var(--marca); white-space: nowrap; }
 
 nav#abas {
   position: fixed;
@@ -246,6 +250,8 @@ nav#abas a.ativa { color: var(--marca); font-weight: 700; }
   padding: 11px 14px;
   z-index: 20;
   font-size: 15px;
+  pointer-events: none;
 }
 
-#toast button { background: none; border: 0; color: #7fe0bf; font-weight: 600; padding: 2px 6px; }
+/* O aviso passa os toques para o que está embaixo, menos nos próprios botões. */
+#toast button { background: none; border: 0; color: #7fe0bf; font-weight: 600; padding: 2px 6px; pointer-events: auto; }

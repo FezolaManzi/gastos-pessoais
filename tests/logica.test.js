@@ -3,11 +3,17 @@ import assert from 'node:assert/strict';
 import { parseOfx } from '../src/inter-ofx.js';
 import { parseFaturaCsv } from '../src/inter-fatura.js';
 import { maisRecentePrimeiro, parseLancamento, parseValor } from '../src/lancamento.js';
-import { compilarRegras, categorizar, regraDeCorrecao, A_CLASSIFICAR } from '../src/categorias.js';
+import {
+  compilarRegras, categorizar, categorizarTransacao, regraDeCorrecao, A_CLASSIFICAR, CARTAO_SEM_DETALHE, FATURA,
+} from '../src/categorias.js';
 import {
   calcularEnvelope, contaNoEnvelope, dinheiroLivre, ehFixo, historicoFechamentos, registrarFechamentos, relatorioItens, resumoMes,
+  saldoReserva, statusInvestimento,
 } from '../src/envelope.js';
-import { desfazerVinculo, idsDeImportacao, planejarImportacao, retirarDasRevisoes, vincular, vincularSoma } from '../src/importador.js';
+import {
+  desfazerVinculo, desligarPagamento, faturasDepoisDe, guardarFatura, idsDeImportacao, ligarFaturasAguardando, ligarPagamento,
+  migrarPagamentosFatura, pagamentoJaLigado, pagamentosDaFatura, planejarImportacao, resumoFatura, retirarDasRevisoes, vincular, vincularSoma,
+} from '../src/importador.js';
 import { montarBackup, precisaLembrete, validarBackup } from '../src/backup.js';
 
 const config = {
@@ -434,4 +440,207 @@ test('ordem: o horário do lançamento sobrevive a ligar e separar do extrato', 
   assert.equal(unico.manuais[0].criadoEm, criadoEm);
   const soma = desfazerVinculo(vincularSoma(banco, [manual('m', '2026-11-08', 500, { criadoEm })]), 'Mercado');
   assert.equal(soma.manuais[0].criadoEm, criadoEm);
+});
+
+// ---- Restam no mês ----
+
+test('envelope: restam até o fim do mês é o livre menos o gasto do mês', () => {
+  const e = calcularEnvelope(config, [gasto('2026-11-01', 10000), gasto('2026-11-02', 5000)], '2026-11-02');
+  assert.equal(e.restaMes, 380995 - 15000);
+  assert.equal(calcularEnvelope(config, [gasto('2026-11-01', 400000)], '2026-11-02').restaMes, 380995 - 400000);
+});
+
+// ---- Investimento + Reserva ----
+
+const cfgInv = { ...config, investimento: 130000, reservaMeta: 1800000, reservaSaldo: 0, reservaSaldoEm: null };
+
+test('reserva: fica fora do envelope e não é gasto, como o investimento', () => {
+  const t = gasto('2026-12-02', 67500, { tipo: 'pix_enviado', categoria: 'Reserva' });
+  assert.equal(contaNoEnvelope(t, config), false);
+  const r = resumoMes([t, gasto('2026-12-03', 62500, { categoria: 'Investimento' })], '2026-12', config);
+  assert.equal(r.total, 0);
+  assert.equal(r.aporte, 130000);
+  assert.equal(r.investimento, 62500);
+  assert.equal(r.reserva, 67500);
+});
+
+test('investido no mês: soma Investimento e Reserva, só do mês', () => {
+  const lista = [
+    gasto('2026-12-03', 62500, { categoria: 'Investimento' }),
+    gasto('2026-12-04', 30000, { categoria: 'Reserva' }),
+    gasto('2026-11-28', 99999, { categoria: 'Reserva' }),
+  ];
+  const s = statusInvestimento(cfgInv, lista, '2026-12-04', '2026-12-04');
+  assert.equal(s.investido, 92500);
+  assert.equal(s.investimento, 62500);
+  assert.equal(s.reserva, 30000);
+  assert.equal(s.falta, 37500);
+  assert.equal(s.atrasado, false);
+});
+
+test('investido no mês: alerta só depois do dia 5, se não completou', () => {
+  const pouco = [gasto('2026-12-03', 62500, { categoria: 'Investimento' })];
+  assert.equal(statusInvestimento(cfgInv, pouco, '2026-12-05', '2026-12-05').atrasado, false);
+  assert.equal(statusInvestimento(cfgInv, pouco, '2026-12-06', '2026-12-06').atrasado, true);
+  const completo = [...pouco, gasto('2026-12-04', 67500, { categoria: 'Reserva' })];
+  const s = statusInvestimento(cfgInv, completo, '2026-12-20', '2026-12-20');
+  assert.equal(s.falta, 0);
+  assert.equal(s.atrasado, false);
+});
+
+test('investido no mês: avisa que o extrato pode não ter chegado ao dia 5', () => {
+  assert.equal(statusInvestimento(cfgInv, [], '2026-12-08', '2026-12-03').extratoAntesDoPrazo, true);
+  assert.equal(statusInvestimento(cfgInv, [], '2026-12-08', null).extratoAntesDoPrazo, true);
+  assert.equal(statusInvestimento(cfgInv, [], '2026-12-08', '2026-12-07').extratoAntesDoPrazo, false);
+});
+
+test('reserva: saldo informado mais as transferências depois da data informada', () => {
+  const lista = [
+    gasto('2026-12-01', 50000, { categoria: 'Reserva' }),
+    gasto('2026-12-05', 20000, { categoria: 'Reserva' }),
+    gasto('2026-12-06', 67500, { categoria: 'Reserva' }),
+    gasto('2026-12-06', 62500, { categoria: 'Investimento' }),
+  ];
+  assert.equal(saldoReserva({ ...cfgInv, reservaSaldo: 1000000, reservaSaldoEm: '2026-12-05' }, lista), 1000000 + 67500);
+  assert.equal(saldoReserva(cfgInv, lista), 50000 + 20000 + 67500);
+});
+
+// ---- Extras ----
+
+const entrada = (data, centavos, extra = {}) => ({
+  data, centavos, tipo: 'pix_recebido', contraparte: 'Empresa', memo: '', categoria: 'Extra', ...extra,
+});
+
+test('extra: fica fora do envelope e do total gasto, separado por destino', () => {
+  const lista = [
+    entrada('2026-12-01', 337500, { destino: 'Reserva' }),
+    entrada('2026-12-10', 50000, { destino: 'Viagem' }),
+    entrada('2026-12-24', 20000, { destino: 'Outro' }),
+    entrada('2026-12-25', 10000),
+    gasto('2026-12-02', 10000),
+  ];
+  assert.equal(calcularEnvelope(config, lista, '2026-12-31').gastoMes, 10000);
+  const r = resumoMes(lista, '2026-12', config);
+  assert.equal(r.total, 10000);
+  assert.equal(r.extras.total, 417500);
+  assert.deepEqual([...r.extras.porDestino], [['Reserva', 337500], ['Viagem', 50000], ['Outro', 30000]]);
+});
+
+test('extra: crédito que não é Pix também fica fora do envelope', () => {
+  const t = entrada('2026-12-01', 337500, { tipo: 'outro' });
+  assert.equal(contaNoEnvelope(t, config), false);
+});
+
+// ---- Fatura: pagamento sem detalhe ----
+
+const pagamento = (data, centavos, extra = {}) => ({
+  id: `pag-${data}`, data, centavos: -centavos, tipo: 'pagamento_fatura', contraparte: 'Pagamento Fatura', memo: '', categoria: CARTAO_SEM_DETALHE, ...extra,
+});
+const compra = (data, centavos, extra = {}) => ({
+  id: `cartao-${data}-${centavos}`, data, centavos: -centavos, tipo: 'cartao', contraparte: 'Loja', memo: 'Cartão', categoria: 'Compras', ...extra,
+});
+
+test('fatura: pagamento novo do extrato entra como Cartão (sem detalhe)', () => {
+  const [t] = parseOfx(ofx([['20261215', '-144.86', 'Pagamento efetuado: "Debito Automatico Fatura Cartao Inter"', 'Pagamento Fatura']]));
+  assert.equal(categorizarTransacao(t, compilarRegras(), 0).categoria, CARTAO_SEM_DETALHE);
+});
+
+test('fatura: sem a fatura importada, o pagamento conta no envelope no dia do pagamento', () => {
+  const e = calcularEnvelope(config, [pagamento('2026-12-15', 14486)], '2026-12-15');
+  assert.equal(e.gastoHoje, 14486);
+  assert.equal(resumoMes([pagamento('2026-12-15', 14486)], '2026-12', config).porCategoria.get(CARTAO_SEM_DETALHE), 14486);
+});
+
+test('fatura: importada depois, troca o pagamento pelas compras sem duplicar', () => {
+  const itens = [compra('2026-11-20', 4486), compra('2026-12-05', 10000)];
+  const p = pagamento('2026-12-15', 14486);
+  const fatura = resumoFatura(itens);
+  assert.deepEqual(fatura, { total: 14486, primeiraCompra: '2026-11-20', ultimaCompra: '2026-12-05' });
+  const { automatico } = pagamentosDaFatura(fatura, [p, ...itens]);
+  assert.equal(automatico.id, p.id);
+  const ligado = ligarPagamento(automatico, fatura);
+  assert.equal(ligado.categoria, FATURA);
+  const depois = [ligado, ...itens];
+  assert.equal(calcularEnvelope(config, depois, '2026-12-31').gastoMes, 10000);
+  assert.equal(calcularEnvelope(config, depois, '2026-11-30').gastoMes, 4486);
+  assert.equal(resumoMes(depois, '2026-12', config).total, 10000);
+  assert.equal(pagamentoJaLigado(fatura, depois).id, p.id);
+});
+
+test('fatura: só liga sozinha com um único pagamento de valor exato depois da última compra', () => {
+  const fatura = resumoFatura([compra('2026-11-20', 1990)]);
+  const antes = pagamento('2026-11-15', 1990);
+  const depois = pagamento('2026-12-15', 1990);
+  const longe = pagamento('2027-02-15', 1990);
+  const r = pagamentosDaFatura(fatura, [antes, depois, longe]);
+  assert.equal(r.automatico.id, depois.id);
+  assert.deepEqual(r.candidatos.map((t) => t.id), [depois.id]);
+});
+
+test('fatura: valor diferente ou dois pagamentos iguais pedem escolha', () => {
+  const fatura = resumoFatura([compra('2026-11-05', 1990)]);
+  const a = pagamento('2026-11-15', 1990);
+  const b = pagamento('2026-12-15', 1990);
+  const c = pagamento('2026-12-01', 5000);
+  const r = pagamentosDaFatura(fatura, [c, b, a]);
+  assert.equal(r.automatico, null);
+  assert.deepEqual(r.candidatos.map((t) => t.id), [a.id, b.id, c.id]);
+  assert.equal(pagamentosDaFatura(fatura, [c]).automatico, null);
+});
+
+test('fatura: pagamento já ligado não é candidato de outra fatura', () => {
+  const fatura = resumoFatura([compra('2026-12-05', 1990)]);
+  const ligado = ligarPagamento(pagamento('2026-12-15', 1990), resumoFatura([compra('2026-12-01', 1990)]));
+  assert.deepEqual(pagamentosDaFatura(fatura, [ligado]).candidatos, []);
+});
+
+test('fatura: importada antes do pagamento, liga quando o extrato traz o pagamento', () => {
+  const parcial = resumoFatura([compra('2026-11-20', 4486)]);
+  const completa = resumoFatura([compra('2026-11-20', 4486), compra('2026-12-05', 10000)]);
+  const proxima = resumoFatura([compra('2026-12-20', 3000)]);
+  let aguardando = guardarFatura(guardarFatura(guardarFatura([], parcial), completa), proxima);
+  aguardando = guardarFatura(aguardando, completa);
+  assert.equal(aguardando.length, 3);
+  const r = ligarFaturasAguardando([pagamento('2026-12-15', 14486), pagamento('2026-12-16', 777)], aguardando);
+  assert.deepEqual(r.ligados.map((t) => [t.id, t.categoria]), [['pag-2026-12-15', FATURA]]);
+  assert.deepEqual(r.aguardando, [proxima]);
+});
+
+test('fatura: sem fatura guardada de mesmo valor, o pagamento segue sem detalhe', () => {
+  const aguardando = [resumoFatura([compra('2026-11-20', 5000)])];
+  const r = ligarFaturasAguardando([pagamento('2026-12-15', 14486)], aguardando);
+  assert.equal(r.ligados.length, 0);
+  assert.deepEqual(r.aguardando, aguardando);
+});
+
+test('fatura: ligar dispensa as guardadas até ela', () => {
+  const velha = resumoFatura([compra('2026-11-01', 100)]);
+  const nova = resumoFatura([compra('2026-12-20', 100)]);
+  assert.deepEqual(faturasDepoisDe([velha, nova], resumoFatura([compra('2026-12-05', 100)])), [nova]);
+});
+
+test('fatura: desligar faz o pagamento voltar a contar', () => {
+  const ligado = ligarPagamento(pagamento('2026-12-15', 1990, { manterSemDetalhe: true }), resumoFatura([compra('2026-12-01', 1990)]));
+  assert.equal(ligado.manterSemDetalhe, undefined);
+  const solto = desligarPagamento(ligado);
+  assert.equal(solto.fatura, undefined);
+  assert.equal(contaNoEnvelope(solto, config), true);
+});
+
+test('fatura: migra pagamentos antigos conforme havia compras do cartão importadas', () => {
+  const antigo = (data) => pagamento(data, 1990, { categoria: FATURA });
+  const lista = [antigo('2026-09-15'), antigo('2026-10-15'), compra('2026-10-02', 1990), compra('2026-07-20', 500)];
+  const migrados = migrarPagamentosFatura(lista);
+  assert.deepEqual(migrados.map((t) => [t.data, t.categoria]), [['2026-09-15', CARTAO_SEM_DETALHE], ['2026-10-15', FATURA]]);
+  assert.deepEqual(migrados[1].fatura, { migrada: true });
+  const depois = lista.map((t) => migrados.find((m) => m.id === t.id) || t);
+  assert.deepEqual(migrarPagamentosFatura(depois), []);
+});
+
+test('fatura: reimportar o CSV não duplica as compras', () => {
+  const csv = '"Data";"Lançamento";"Categoria";"Tipo";"Valor"\n"20/11/2026";"Loja X";"Compras";"Compra à vista";"R$ 44,86"\n';
+  const novas = parseFaturaCsv(csv).transacoes;
+  const p1 = planejarImportacao({ novas, existentes: [], regras: compilarRegras(), salario: 0 });
+  const p2 = planejarImportacao({ novas, existentes: p1.adicionar, regras: compilarRegras(), salario: 0 });
+  assert.equal(p2.adicionar.length, 0);
 });

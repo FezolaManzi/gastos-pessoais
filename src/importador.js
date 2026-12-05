@@ -1,8 +1,10 @@
 // Regras de importação: não duplicar e casar lançamentos manuais com o extrato.
 import { normalizar } from './inter-ofx.js';
-import { A_CLASSIFICAR, categorizarTransacao } from './categorias.js';
+import { A_CLASSIFICAR, CARTAO_SEM_DETALHE, FATURA, categorizarTransacao } from './categorias.js';
 
 const TIPOS_CASAVEIS = ['debito', 'pix_enviado', 'cartao'];
+// O pagamento vem depois do fechamento da fatura, que vem depois da última compra.
+const JANELA_PAGAMENTO_DIAS = 45;
 
 // O FITID do Inter numera o dia a partir da transação mais recente e muda ao longo do dia.
 // Por isso o id usa os dados da transação e a ordem de ocorrência entre iguais.
@@ -138,5 +140,81 @@ export function retirarDasRevisoes(transacoes, ids) {
     .map((t) => {
       const revisao = t.revisao?.filter((id) => !ids.includes(id));
       return { ...t, revisao: revisao?.length ? revisao : undefined, revisaoSoma: usados(t.revisaoSoma) ? undefined : t.revisaoSoma };
+    });
+}
+
+// ---- Fatura do cartão ----
+// Sem a fatura importada, o pagamento conta como Cartão (sem detalhe). Ao ligar o pagamento à fatura,
+// ele deixa de contar e ficam só as compras, cada uma no dia em que foi feita.
+
+export function resumoFatura(itens) {
+  const datas = itens.map((t) => t.data).sort();
+  return { total: -itens.reduce((s, t) => s + t.centavos, 0), primeiraCompra: datas[0], ultimaCompra: datas.at(-1) };
+}
+
+const mesmaFatura = (a, b) => a.total === b.total && a.primeiraCompra === b.primeiraCompra && a.ultimaCompra === b.ultimaCompra;
+const pagamentoSemDetalhe = (t) => t.tipo === 'pagamento_fatura' && t.categoria === CARTAO_SEM_DETALHE;
+const podePagar = (pagamento, fatura) => pagamento.data >= fatura.ultimaCompra
+  && distanciaDias(pagamento.data, fatura.ultimaCompra) <= JANELA_PAGAMENTO_DIAS;
+const valorBate = (pagamento, fatura) => -pagamento.centavos === fatura.total;
+
+export function pagamentoJaLigado(fatura, transacoes) {
+  return transacoes.find((t) => t.tipo === 'pagamento_fatura' && t.fatura && mesmaFatura(t.fatura, fatura)) || null;
+}
+
+// Liga sozinho só quando um único pagamento tem o valor exato; senão o usuário escolhe entre os candidatos.
+export function pagamentosDaFatura(fatura, transacoes) {
+  const candidatos = transacoes
+    .filter((t) => pagamentoSemDetalhe(t) && podePagar(t, fatura))
+    .sort((a, b) => (valorBate(b, fatura) - valorBate(a, fatura)) || a.data.localeCompare(b.data));
+  const exatos = candidatos.filter((t) => valorBate(t, fatura));
+  return { automatico: exatos.length === 1 ? exatos[0] : null, candidatos };
+}
+
+export function ligarPagamento(pagamento, fatura) {
+  const { manterSemDetalhe, ...resto } = pagamento;
+  const { total, primeiraCompra, ultimaCompra } = fatura;
+  return { ...resto, categoria: FATURA, fatura: { total, primeiraCompra, ultimaCompra } };
+}
+
+export function desligarPagamento(pagamento) {
+  const { fatura, ...resto } = pagamento;
+  return { ...resto, categoria: CARTAO_SEM_DETALHE };
+}
+
+// Fatura importada antes de o pagamento aparecer no extrato: fica guardada até ele chegar.
+export function guardarFatura(aguardando, fatura) {
+  const { total, primeiraCompra, ultimaCompra } = fatura;
+  return aguardando.some((f) => mesmaFatura(f, fatura)) ? aguardando : [...aguardando, { total, primeiraCompra, ultimaCompra }];
+}
+
+// Ligar uma fatura dispensa as guardadas até ela: são versões parciais da mesma fatura ou de faturas já pagas.
+export function faturasDepoisDe(aguardando, fatura) {
+  return aguardando.filter((f) => f.ultimaCompra > fatura.ultimaCompra);
+}
+
+export function ligarFaturasAguardando(pagamentosNovos, aguardando) {
+  let restantes = aguardando;
+  const ligados = [];
+  for (const p of pagamentosNovos.filter(pagamentoSemDetalhe).sort((a, b) => a.data.localeCompare(b.data))) {
+    const fatura = restantes
+      .filter((f) => podePagar(p, f) && valorBate(p, f))
+      .sort((a, b) => b.ultimaCompra.localeCompare(a.ultimaCompra))[0];
+    if (!fatura) continue;
+    ligados.push(ligarPagamento(p, fatura));
+    restantes = faturasDepoisDe(restantes, fatura);
+  }
+  return { ligados, aguardando: restantes };
+}
+
+// Antes, o pagamento da fatura nunca contava. Se já havia compras do cartão até 45 dias antes dele,
+// a fatura foi importada; senão ele passa a contar como Cartão (sem detalhe).
+export function migrarPagamentosFatura(transacoes) {
+  const compras = transacoes.filter((t) => t.tipo === 'cartao');
+  return transacoes
+    .filter((t) => t.tipo === 'pagamento_fatura' && t.categoria === FATURA && !t.fatura)
+    .map((p) => {
+      const temCompras = compras.some((c) => c.data <= p.data && distanciaDias(c.data, p.data) <= JANELA_PAGAMENTO_DIAS);
+      return temCompras ? { ...p, fatura: { migrada: true } } : { ...p, categoria: CARTAO_SEM_DETALHE };
     });
 }

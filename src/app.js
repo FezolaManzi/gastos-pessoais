@@ -3,18 +3,22 @@ import { lerTudo, gravar, gravarMeta, substituirTudo } from './db.js';
 import { parseOfx, normalizar } from './inter-ofx.js';
 import { parseFaturaCsv } from './inter-fatura.js';
 import {
-  A_CLASSIFICAR, CATEGORIAS_GASTO, OUTRAS_ENTRADAS, PRESENTES, REPASSE, SALARIO, VIAGEM,
+  A_CLASSIFICAR, CARTAO_SEM_DETALHE, CATEGORIAS_GASTO, DESTINOS_EXTRA, EXTRA, OUTRAS_ENTRADAS, PRESENTES, REPASSE, SALARIO, VIAGEM,
   categorizar, categorizarTransacao, compilarRegras, ehCredito, regraDeCorrecao,
 } from './categorias.js';
 import {
-  CONFIG_PADRAO, calcularEnvelope, compararMeses, dinheiroLivre, historicoFechamentos, registrarFechamentos, relatorioItens, resumoMes, totalFixos,
+  CONFIG_PADRAO, DIA_LIMITE_INVESTIMENTO, calcularEnvelope, compararMeses, dinheiroLivre, historicoFechamentos, registrarFechamentos, relatorioItens,
+  resumoMes, saldoReserva, statusInvestimento, totalFixos,
 } from './envelope.js';
-import { desfazerVinculo, planejarImportacao, retirarDasRevisoes, vincular, vincularSoma } from './importador.js';
+import {
+  desfazerVinculo, desligarPagamento, faturasDepoisDe, guardarFatura, ligarFaturasAguardando, ligarPagamento, migrarPagamentosFatura,
+  pagamentoJaLigado, pagamentosDaFatura, planejarImportacao, resumoFatura, retirarDasRevisoes, vincular, vincularSoma,
+} from './importador.js';
 import { diasAntes, isoLocal, maisRecentePrimeiro, mesAnterior, mesSeguinte, parseLancamento, parseValor } from './lancamento.js';
 import { ITENS_PADRAO, montarBackup, precisaLembrete, validarBackup } from './backup.js';
 
 const S = { transacoes: [], regras: [], itens: [], meta: {}, mes: null, grupo: null };
-const CATEGORIAS_ENTRADA = [SALARIO, OUTRAS_ENTRADAS, REPASSE];
+const CATEGORIAS_ENTRADA = [SALARIO, OUTRAS_ENTRADAS, EXTRA, REPASSE];
 const ABAS = [['hoje', 'Hoje'], ['lancar', 'Lançar'], ['extrato', 'Extrato'], ['resumo', 'Resumo'], ['ajustes', 'Ajustes']];
 const MESES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
 
@@ -27,6 +31,13 @@ const nomeMes = (mes) => `${MESES[Number(mes.slice(5)) - 1]} ${mes.slice(0, 4)}`
 const paraCampo = (c) => (c / 100).toFixed(2).replace('.', ',');
 const aClassificar = () => S.transacoes.filter((t) => t.categoria === A_CLASSIFICAR);
 const emRevisao = () => S.transacoes.filter((t) => t.revisao || t.revisaoSoma).sort(maisRecentePrimeiro);
+function faturasSemDetalhe() {
+  const { inicioHistorico } = ajustes();
+  return S.transacoes
+    .filter((t) => t.tipo === 'pagamento_fatura' && t.categoria === CARTAO_SEM_DETALHE && !t.manterSemDetalhe
+      && (!inicioHistorico || t.data.slice(0, 7) >= inicioHistorico))
+    .sort(maisRecentePrimeiro);
+}
 const ehEntrada = (t) => ehCredito(t);
 const modoInstalado = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 
@@ -45,10 +56,19 @@ function fecharSheet() {
   $('sheet').replaceChildren();
 }
 
-function abrirSheet(...filhos) {
+function mostrarSheet(filhos, fechaAoTocarFora) {
   const folha = el('div', { class: 'folha' }, ...filhos);
-  const veu = el('div', { class: 'veu', onclick: (e) => { if (e.target === veu) fecharSheet(); } }, folha);
+  const veu = el('div', { class: 'veu', onclick: (e) => { if (fechaAoTocarFora && e.target === veu) fecharSheet(); } }, folha);
   $('sheet').replaceChildren(veu);
+}
+
+function abrirSheet(...filhos) {
+  mostrarSheet(filhos, true);
+}
+
+// Para escolhas que não podem ficar sem resposta: só fecha por um dos botões.
+function abrirEscolha(...filhos) {
+  mostrarSheet(filhos, false);
 }
 
 let timerToast;
@@ -136,7 +156,7 @@ async function lancarItem(item) {
 }
 
 async function corrigirCategoria(t, categoria) {
-  const atualizada = [{ ...t, categoria, fixada: true }];
+  const atualizada = [{ ...t, categoria, destino: undefined, fixada: true }];
   const put = { transacoes: atualizada };
   if (!ehEntrada(t) && normalizar(t.contraparte)) {
     const regra = regraDeCorrecao(t, categoria);
@@ -154,13 +174,130 @@ async function corrigirCategoria(t, categoria) {
   toast(extras ? `${categoria}: regra criada e ${extras} iguais atualizadas` : `${categoria}: regra criada`);
 }
 
+async function salvarExtra(t, destino) {
+  await gravar({ put: { transacoes: [{ ...t, categoria: EXTRA, destino, fixada: true }] } });
+  await recarregar();
+  toast(`Extra → ${destino}`);
+}
+
+function escolherDestino(t) {
+  abrirSheet(
+    el('h2', {}, 'Destino do extra'),
+    el('p', { class: 'suave' }, `${t.contraparte} · ${brl(t.centavos)}. Fica fora do envelope.`),
+    el('div', { class: 'chips' }, DESTINOS_EXTRA.map((d) => el('button', {
+      class: `chip${d === t.destino ? ' ativo' : ''}`,
+      onclick: async () => { fecharSheet(); await salvarExtra(t, d); },
+    }, d))),
+    el('button', { class: 'botao sec bloco', onclick: fecharSheet }, 'Cancelar'),
+  );
+}
+
+// ---- Fatura do cartão ----
+
+async function ligarFatura(pagamento, fatura) {
+  const cfg = ajustes();
+  await gravar({
+    put: {
+      transacoes: [ligarPagamento(pagamento, fatura)],
+      meta: [{ chave: 'ajustes', valor: { ...cfg, faturasAguardando: faturasDepoisDe(cfg.faturasAguardando, fatura) } }],
+    },
+  });
+  await recarregar();
+}
+
+async function guardarFaturaAguardando(fatura) {
+  const cfg = ajustes();
+  await salvarAjustes({ faturasAguardando: guardarFatura(cfg.faturasAguardando, fatura) });
+}
+
+const textoPagamento = (p) => `${dataCurta(p.data)} (${brl(-p.centavos)})`;
+
+function mostrarResultado(titulo, ...textos) {
+  abrirSheet(
+    el('h2', {}, titulo),
+    textos.filter(Boolean).map((t) => el('p', {}, t)),
+    el('button', { class: 'botao bloco', onclick: fecharSheet }, 'OK'),
+  );
+}
+
+// Depois de importar a fatura, o pagamento correspondente deixa de contar: ficam só as compras.
+async function concluirFatura(itens, resumo) {
+  const fatura = resumoFatura(itens);
+  const ligado = pagamentoJaLigado(fatura, S.transacoes);
+  if (fatura.total <= 0 || ligado) {
+    return mostrarResultado('Fatura importada', resumo, ligado ? `Já estava ligada ao pagamento de ${textoPagamento(ligado)}.` : null);
+  }
+  const { automatico, candidatos } = pagamentosDaFatura(fatura, S.transacoes);
+  if (automatico) {
+    await ligarFatura(automatico, fatura);
+    return mostrarResultado('Fatura importada', resumo,
+      `Ligada ao pagamento de ${textoPagamento(automatico)}: ele sai do envelope e entram as compras, cada uma no seu dia, sem duplicar.`);
+  }
+  if (!candidatos.length) {
+    await guardarFaturaAguardando(fatura);
+    return mostrarResultado('Fatura importada', resumo,
+      'O pagamento desta fatura ainda não está no extrato. Quando ele chegar, não vai contar de novo.');
+  }
+  return abrirEscolha(
+    el('h2', {}, 'Qual pagamento quitou esta fatura?'),
+    el('p', { class: 'suave' }, resumo),
+    el('p', {}, `Compras de ${dataCurta(fatura.primeiraCompra)} a ${dataCurta(fatura.ultimaCompra)}, total ${brl(fatura.total)}. O pagamento escolhido sai do envelope e ficam as compras.`),
+    candidatos.map((p) => el('button', {
+      class: 'botao sec bloco',
+      onclick: async () => {
+        fecharSheet();
+        await ligarFatura(p, fatura);
+        toast(`Fatura ligada ao pagamento de ${dataCurta(p.data)}`);
+      },
+    }, `Pago em ${textoPagamento(p)}${-p.centavos === fatura.total ? ' · mesmo valor' : ''}`)),
+    el('button', {
+      class: 'botao sec bloco',
+      onclick: async () => {
+        fecharSheet();
+        await guardarFaturaAguardando(fatura);
+        toast('Quando o pagamento chegar no extrato, ele não vai contar de novo');
+      },
+    }, 'Nenhum: ainda não foi paga'),
+  );
+}
+
+async function manterSemDetalhe(t) {
+  await gravar({ put: { transacoes: [{ ...t, manterSemDetalhe: true }] } });
+  await recarregar();
+  toast('Fica como Cartão (sem detalhe)');
+}
+
+async function desligarDaFatura(t) {
+  await gravar({ put: { transacoes: [desligarPagamento(t)] } });
+  await recarregar();
+  toast('O pagamento volta a contar como Cartão (sem detalhe)');
+}
+
+function abrirFaturasSemDetalhe() {
+  const lista = faturasSemDetalhe();
+  abrirSheet(
+    el('h2', {}, 'Faturas sem detalhe'),
+    el('p', {}, 'Cada pagamento conta no envelope como Cartão (sem detalhe), no dia em que foi pago. Importe o CSV da fatura e ele é trocado pelas compras, cada uma no seu dia, sem duplicar.'),
+    el('button', { class: 'botao bloco', onclick: () => { fecharSheet(); escolherArquivo(importarArquivo); } }, 'Importar fatura (.csv)'),
+    el('div', { class: 'cartao' }, lista.map((p) => el('div', { class: 'lista-acao' },
+      el('span', {}, `Pago em ${textoPagamento(p)}`),
+      el('button', {
+        class: 'neutro',
+        onclick: async () => { await manterSemDetalhe(p); if (faturasSemDetalhe().length) abrirFaturasSemDetalhe(); else fecharSheet(); },
+      }, 'Manter assim')))),
+    el('p', { class: 'suave' }, '"Manter assim" para de avisar e o pagamento segue contando como Cartão (sem detalhe).'),
+    el('button', { class: 'botao sec bloco', onclick: fecharSheet }, 'Fechar'),
+  );
+}
+
 async function importarArquivo(arquivo) {
   try {
     const buffer = await arquivo.arrayBuffer();
     const latin = new TextDecoder('windows-1252').decode(buffer);
+    const ehExtrato = /<OFX>/i.test(latin);
     let novas;
     let foraDaConta = 0;
-    if (/<OFX>/i.test(latin)) {
+    if (ehExtrato) {
       novas = parseOfx(latin);
     } else {
       const fatura = parseFaturaCsv(new TextDecoder('utf-8').decode(buffer).replace(/^﻿/, ''));
@@ -180,21 +317,37 @@ async function importarArquivo(arquivo) {
     }
     for (const { banco, candidatos } of plano.revisoes) mapa.set(banco.id, { ...banco, revisao: candidatos.map((c) => c.id) });
     for (const { banco, itens } of plano.revisoesSoma) mapa.set(banco.id, { ...banco, revisaoSoma: itens.map((m) => m.id) });
-    const maior = novas.map((t) => t.data).sort().at(-1);
-    await gravar({
-      put: { transacoes: [...mapa.values()], meta: [{ chave: 'ultimoExtrato', valor: maior }] },
-      del: { transacoes: del },
-    });
+    const meta = [];
+    let semDetalhe = 0;
+    let trocados = 0;
+    if (ehExtrato) {
+      // A data do extrato só avança: importar um período antigo não a faz voltar.
+      const maior = novas.map((t) => t.data).sort().at(-1);
+      if (!S.meta.ultimoExtrato || maior > S.meta.ultimoExtrato) meta.push({ chave: 'ultimoExtrato', valor: maior });
+      const pagamentos = plano.adicionar.filter((t) => t.tipo === 'pagamento_fatura');
+      const cfg = ajustes();
+      const { ligados, aguardando } = ligarFaturasAguardando(pagamentos, cfg.faturasAguardando);
+      for (const t of ligados) mapa.set(t.id, t);
+      if (ligados.length) meta.push({ chave: 'ajustes', valor: { ...cfg, faturasAguardando: aguardando } });
+      trocados = ligados.length;
+      semDetalhe = pagamentos.length - ligados.length;
+    }
+    await gravar({ put: { transacoes: [...mapa.values()], meta }, del: { transacoes: del } });
     await recarregar();
     const partes = [`${plano.adicionar.length} novas`, `${plano.ignoradas} já existiam`];
     if (foraDaConta) partes.push(`${foraDaConta} pagamentos de fatura ignorados`);
     if (plano.vinculos.length) partes.push(`${plano.vinculos.length} ligadas a lançamentos manuais`);
     const paraRevisar = plano.revisoes.length + plano.revisoesSoma.length;
     if (paraRevisar) partes.push(`${paraRevisar} para revisar`);
-    abrirSheet(
-      el('h2', {}, 'Importação concluída'),
-      el('p', {}, partes.join(' · ')),
-      el('button', { class: 'botao bloco', onclick: fecharSheet }, 'OK'),
+    if (!ehExtrato) {
+      await concluirFatura(novas, partes.join(' · '));
+      return;
+    }
+    mostrarResultado(
+      'Importação concluída',
+      partes.join(' · '),
+      trocados ? `${trocados === 1 ? 'Um pagamento de fatura foi trocado' : `${trocados} pagamentos de fatura foram trocados`} pelas compras da fatura já importada.` : null,
+      semDetalhe ? `${semDetalhe === 1 ? 'Um pagamento de fatura conta' : `${semDetalhe} pagamentos de fatura contam`} como Cartão (sem detalhe) até você importar o CSV da fatura.` : null,
     );
   } catch (erro) {
     abrirSheet(
@@ -250,6 +403,7 @@ async function importarBackup(arquivo) {
     if (!confirm(`Substituir todos os dados deste aparelho por este backup (${resumo})?`)) return;
     await substituirTudo(dados, new Date().toISOString());
     await recarregar();
+    await migrarDados();
     await atualizarFechamentos();
     await recarregar();
     toast('Backup restaurado');
@@ -289,6 +443,14 @@ async function marcarReserva(mes) {
   await salvarAjustes({ fechamentos: { ...cfg.fechamentos, [mes]: { ...cfg.fechamentos[mes], reserva: true } } });
 }
 
+// Dados gravados por versões anteriores do app.
+async function migrarDados() {
+  const pagamentos = migrarPagamentosFatura(S.transacoes);
+  if (!pagamentos.length) return;
+  await gravar({ put: { transacoes: pagamentos } });
+  await recarregar();
+}
+
 async function atualizarFechamentos() {
   const fechamentos = registrarFechamentos(ajustes(), S.transacoes, hoje());
   if (fechamentos) await gravarMeta('ajustes', { ...ajustes(), fechamentos });
@@ -315,10 +477,11 @@ function chipsCategorias(t, aoEscolher) {
 function linhaTransacao(t) {
   const positivo = t.centavos > 0;
   const nota = t.detalhe ? ` · ${t.detalhe.descricao}` : '';
+  const categoria = t.categoria === EXTRA && t.destino ? `${EXTRA} → ${t.destino}` : t.categoria;
   return el('button', { class: 'tx', onclick: () => abrirTransacao(t) },
     el('span', {},
       el('div', { class: 'nome' }, t.contraparte),
-      el('div', { class: 'suave' }, `${dataCurta(t.data)} · ${t.categoria}${nota}`)),
+      el('div', { class: 'suave' }, `${dataCurta(t.data)} · ${categoria}${nota}`)),
     el('span', { class: `valor${positivo ? ' positivo' : ''}` }, `${positivo ? '+' : ''}${brl(t.centavos).replace('-', '−')}`));
 }
 
@@ -336,12 +499,45 @@ function abrirTransacao(t) {
     el('p', { class: 'suave' }, `${dataCurta(t.data)} · ${brl(t.centavos).replace('-', '−')}${t.cidade ? ` · ${t.cidade}` : ''}`),
     t.detalhe ? el('p', {}, `Detalhe: ${t.detalhe.descricao}`) : null,
     t.tipo === 'pagamento_fatura'
-      ? el('p', { class: 'suave' }, 'Pagamento de fatura não conta como gasto.')
+      ? detalhePagamentoFatura(t)
       : [el('p', { class: 'suave' }, ehEntrada(t) ? 'Categoria:' : 'Categoria (vira regra para este nome):'),
-        chipsCategorias(t, async (c) => { fecharSheet(); await corrigirCategoria(t, c); })],
+        chipsCategorias(t, async (c) => {
+          fecharSheet();
+          if (c === EXTRA) escolherDestino(t);
+          else await corrigirCategoria(t, c);
+        }),
+        t.categoria === EXTRA ? [
+          el('p', { class: 'suave' }, 'Destino do extra (fora do envelope):'),
+          el('div', { class: 'chips' }, DESTINOS_EXTRA.map((d) => el('button', {
+            class: `chip${d === t.destino ? ' ativo' : ''}`,
+            onclick: async () => { fecharSheet(); await salvarExtra(t, d); },
+          }, d))),
+        ] : null],
     acoes,
     el('button', { class: 'botao sec bloco', onclick: fecharSheet }, 'Fechar'),
   );
+}
+
+function detalhePagamentoFatura(t) {
+  if (t.categoria === CARTAO_SEM_DETALHE) {
+    return [
+      el('p', {}, 'Sem a fatura importada, este pagamento conta no envelope como Cartão (sem detalhe). Importe o CSV da fatura e ele é trocado pelas compras, cada uma no seu dia, sem duplicar.'),
+      el('button', { class: 'botao bloco', onclick: () => { fecharSheet(); escolherArquivo(importarArquivo); } }, 'Importar fatura (.csv)'),
+      t.manterSemDetalhe ? null : el('button', {
+        class: 'botao sec bloco',
+        onclick: async () => { fecharSheet(); await manterSemDetalhe(t); },
+      }, 'Manter assim e parar de avisar'),
+    ];
+  }
+  const f = t.fatura;
+  return [
+    el('p', {}, 'Fatura importada: as compras contam no dia em que foram feitas e este pagamento não conta como gasto.'),
+    f?.total ? el('p', { class: 'suave' }, `Compras de ${dataCurta(f.primeiraCompra)} a ${dataCurta(f.ultimaCompra)}, total ${brl(f.total)}.`) : null,
+    el('button', {
+      class: 'botao sec bloco',
+      onclick: async () => { fecharSheet(); await desligarDaFatura(t); },
+    }, 'Desligar da fatura'),
+  ];
 }
 
 function linhaRapida() {
@@ -370,6 +566,18 @@ function avisos() {
       `${nomeMes(sobra.mes)}: sobrou ${brl(sobra.resultado)} → mandar para a reserva `,
       el('button', { class: 'chip', onclick: () => marcarReserva(sobra.mes) }, 'Feito')));
   }
+  const inv = statusInvestimento(ajustes(), S.transacoes, hoje(), S.meta.ultimoExtrato);
+  if (inv.meta && inv.atrasado) {
+    lista.push(el('div', { class: 'aviso alerta' },
+      `Passou o dia ${DIA_LIMITE_INVESTIMENTO} e faltam ${brl(inv.falta)} para completar o investimento do mês.`,
+      inv.extratoAntesDoPrazo ? ' Se já transferiu, importe o extrato.' : ''));
+  }
+  const faturas = faturasSemDetalhe();
+  if (faturas.length) {
+    lista.push(el('button', { class: 'aviso', onclick: abrirFaturasSemDetalhe }, faturas.length === 1
+      ? `Fatura paga em ${textoPagamento(faturas[0])} sem a fatura importada: conta como Cartão (sem detalhe). Toque para importar o CSV.`
+      : `${faturas.length} faturas pagas sem a fatura importada: contam como Cartão (sem detalhe). Toque para importar o CSV.`));
+  }
   if (emRevisao().length) lista.push(el('a', { class: 'aviso', href: '#revisar' }, `${emRevisao().length} para revisar: extrato parecido com lançamento manual`));
   if (aClassificar().length) lista.push(el('a', { class: 'aviso', href: '#classificar' }, `${aClassificar().length} transações a classificar`));
   return lista;
@@ -391,13 +599,35 @@ function telaHoje() {
     el('div', { class: 'cartao destaque' },
       el('div', { class: 'rotulo' }, negativo ? 'Hoje você passou do limite em' : 'Hoje você pode gastar'),
       el('div', { class: `valor ${negativo ? 'falta' : 'positivo'}` }, brl(Math.abs(e.podeHoje))),
+      el('div', { class: `resta${e.restaMes < 0 ? ' falta' : ''}` },
+        e.restaMes >= 0 ? `Restam ${brl(e.restaMes)} até o fim do mês` : `O mês passou do limite em ${brl(-e.restaMes)}`),
       el('div', { class: 'suave' }, `${brl(e.porDia)} por dia · ${e.saldoAnterior >= 0 ? 'sobra' : 'falta'} de ontem ${brl(Math.abs(e.saldoAnterior))}`),
       el('div', { class: 'suave' }, `Gasto hoje ${brl(e.gastoHoje)} · no mês ${brl(e.gastoMes)} de ${brl(e.livre)}`),
       S.meta.ultimoExtrato ? el('div', { class: 'suave' }, `Extrato importado até ${dataCurta(S.meta.ultimoExtrato)}`) : null),
     linhaRapida(),
     avisos(),
+    cartaoInvestimento(cfg),
     el('button', { class: 'botao sec bloco', onclick: () => escolherArquivo(importarArquivo) }, 'Importar extrato ou fatura'),
   ];
+}
+
+function barraProgresso(parte, todo) {
+  const pct = todo > 0 ? Math.min(100, Math.max(0, (parte / todo) * 100)) : 0;
+  return el('div', { class: 'barra' }, el('div', { style: `width:${pct}%` }));
+}
+
+function cartaoInvestimento(cfg) {
+  const s = statusInvestimento(cfg, S.transacoes, hoje(), S.meta.ultimoExtrato);
+  if (!s.meta) return null;
+  let situacao = `Faltam ${brl(s.falta)} até o dia ${DIA_LIMITE_INVESTIMENTO}`;
+  if (!s.falta) situacao = 'Completo';
+  else if (s.atrasado) situacao = `Faltam ${brl(s.falta)}: passou do dia ${DIA_LIMITE_INVESTIMENTO}`;
+  return el('div', { class: 'cartao' },
+    el('div', {}, 'Investido este mês: ', el('strong', {}, `${brl(s.investido)} de ${brl(s.meta)}`)),
+    barraProgresso(s.investido, s.meta),
+    el('div', { class: 'suave', style: 'margin-top:6px' },
+      el('span', { class: s.falta ? (s.atrasado ? 'falta' : '') : 'positivo' }, situacao),
+      ` · Investimento ${brl(s.investimento)} · Reserva ${brl(s.reserva)}`));
 }
 
 function novoItem() {
@@ -543,6 +773,9 @@ function telaResumo() {
   const itens = relatorioItens(S.transacoes, mes);
   const historico = historicoFechamentos(cfg, S.transacoes);
   const fechamento = historico.find((f) => f.mes === mes);
+  const reserva = saldoReserva(cfg, S.transacoes);
+  const { extras } = atual;
+  const destinos = [...extras.porDestino].filter(([, v]) => v).map(([d, v]) => `${d} ${brl(v)}`).join(' · ');
   return [
     el('h1', {}, 'Resumo'),
     navMes(),
@@ -552,8 +785,16 @@ function telaResumo() {
       el('div', { class: 'suave' }, textoVariacao(atual.total, anterior.total)),
       el('p', { style: 'margin-top:10px' }, `Dia a dia (sem fixos, viagem e presentes): ${brl(atual.diaADia)}`),
       el('p', {}, `Viagem${cfg.foraDoEnvelope.includes(VIAGEM) ? ' (fora do envelope)' : ''}: ${brl(atual.viagem)}`),
-      el('p', {}, `Aportes: ${brl(atual.aporte)} de ${brl(cfg.investimento)}`)),
+      el('p', {}, `Aportes: ${brl(atual.aporte)} de ${brl(cfg.investimento)}`,
+        el('span', { class: 'suave' }, ` (Investimento ${brl(atual.investimento)} · Reserva ${brl(atual.reserva)})`)),
+      extras.total ? el('p', {}, `Extras (fora do envelope): ${brl(extras.total)}`, el('span', { class: 'suave' }, ` → ${destinos}`)) : null),
     fechamento ? el('div', { class: `cartao ${fechamento.resultado < 0 ? 'falta' : 'positivo'}` }, `Fechamento: ${textoFechamento(fechamento)}`) : null,
+    el('div', { class: 'cartao' },
+      el('div', { class: 'barra-topo' }, el('span', {}, 'Reserva'), el('strong', {}, `${brl(reserva)} de ${brl(cfg.reservaMeta)}`)),
+      barraProgresso(reserva, cfg.reservaMeta),
+      el('div', { class: 'suave', style: 'margin-top:6px' }, reserva >= cfg.reservaMeta
+        ? 'Meta atingida'
+        : `${Math.floor((Math.max(0, reserva) / cfg.reservaMeta) * 100)}% · faltam ${brl(cfg.reservaMeta - reserva)} · saldo de hoje`)),
     el('h2', {}, 'Por categoria'),
     linhas.length ? linhas.map((l) => el('div', { class: 'barra-linha' },
       el('div', { class: 'barra-topo' }, el('span', {}, l.categoria), el('strong', {}, brl(l.atual))),
@@ -623,9 +864,15 @@ function telaAjustes() {
     el('div', { class: 'cartao' },
       campoDinheiro('Salário', cfg.salario, (v) => salvarAjustes({ salario: v })),
       campoDinheiro('Investimento mensal', cfg.investimento, (v) => salvarAjustes({ investimento: v })),
-      el('p', { class: 'suave' }, `Fixos ${brl(totalFixos(cfg))} · livre ${brl(dinheiroLivre(cfg))} por mês`),
+      el('p', { class: 'suave' }, `Investimento + Reserva, até o dia ${DIA_LIMITE_INVESTIMENTO}. Fixos ${brl(totalFixos(cfg))} · livre ${brl(dinheiroLivre(cfg))} por mês`),
       fora(VIAGEM),
       fora(PRESENTES)),
+    el('h2', {}, 'Reserva'),
+    el('div', { class: 'cartao' },
+      campoDinheiro('Meta', cfg.reservaMeta, (v) => salvarAjustes({ reservaMeta: v })),
+      campoDinheiro('Saldo atual', saldoReserva(cfg, S.transacoes), (v) => salvarAjustes({ reservaSaldo: v, reservaSaldoEm: hoje() })),
+      el('p', { class: 'suave' }, `${cfg.reservaSaldoEm ? `Saldo informado em ${dataCurta(cfg.reservaSaldoEm)}. ` : ''}`
+        + 'As transferências categorizadas como Reserva depois disso somam sozinhas.')),
     el('h2', {}, 'Gastos fixos'),
     el('div', { class: 'cartao' },
       cfg.fixos.map((f, i) => el('div', { class: 'lista-acao' },
@@ -669,6 +916,7 @@ function render() {
 
 async function iniciar() {
   await recarregar();
+  await migrarDados();
   await atualizarFechamentos();
   const put = [];
   if (!S.meta.dispositivo) put.push({ chave: 'dispositivo', valor: crypto.randomUUID().slice(0, 8) });
